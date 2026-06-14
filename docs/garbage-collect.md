@@ -1,0 +1,155 @@
+# Garbage Collection
+
+Garbage collection in the storage engine is split by ownership boundary. Each
+collector needs a proof that its target is unreachable for every active
+snapshot before it can physically remove state.
+
+## Transaction Purge
+
+Transaction purge is governed by `Global_Min_STS`, the oldest active snapshot
+timestamp used by the purge workers. A committed undo or index cleanup record is
+purgeable only when its commit timestamp is strictly older than
+`Global_Min_STS`.
+
+Purge removes runtime-only obligations:
+
+- row undo links whose next version is no longer visible to active snapshots
+- index undo branches after their owning row undo can no longer be rolled back
+- delete overlays created by transaction cleanup when the row/deletion proof is
+available
+
+## Row-Page Undo GC
+
+Row-page undo-chain GC is local to the row page and keeps historical versions
+needed by active readers. Runtime unique-key links are part of that same
+lifecycle: they preserve old unique-key ownership across row chains and are not
+owned by secondary-index full-scan cleanup.
+
+Runtime unique-key links are not collectible merely because a row crossed the
+column-store pivot, disappeared from the deletion buffer, or became cold. They
+are collectible only when rollback/index-undo obligations are gone and
+`Global_Min_STS` proves no active snapshot can require the old owner.
+
+## MemIndex Full-Scan Cleanup
+
+User-table secondary indexes use a hot `MemIndex` and a checkpointed cold
+`DiskTree`. Full-scan cleanup is a memory cleanup pass only. It scans MemIndex
+leaves in bounded batches, never mutates `DiskTree`, and never rebuilds
+checkpointed cold entries into `MemIndex`.
+
+The cleanup pass captures:
+
+- a `TrxReadProof<'ctx>` from the cleanup transaction context
+- one proof-gated `TableRootSnapshot<'ctx>` containing:
+  - table checkpoint timestamp
+  - `pivot_row_id`
+  - `ColumnBlockIndex` root
+  - secondary `DiskTree` roots
+  - deletion checkpoint cutoff
+- caller-supplied `Global_Min_STS`
+
+The scanner inspects each leaf slot's row id and delete state before copying
+encoded key bytes. Hot entries at or above the captured pivot are skipped before
+encoded-key allocation. Hot delete overlays remain transaction index GC's
+responsibility because their proof requires row-page undo-chain context.
+
+Live-entry cleanup is policy-controlled. When enabled, live entries can be
+removed when the captured row id is below the captured pivot and the captured
+`DiskTree` already has the same durable entry:
+
+- unique: same encoded logical key maps to the same row id
+- non-unique: same encoded exact `(logical_key, row_id)` key exists
+
+When live-entry cleanup is disabled, all live entries are skipped before
+encoded-key allocation so the MemIndex can retain a warmer cache over DiskTree.
+Cleanup stats keep live skips and hot delete-overlay skips separate from
+processed cleanup candidate counts.
+
+Delete overlays require overlay-obsolescence proof, not `DiskTree` absence. A
+unique delete-shadow or non-unique delete-marked exact entry below the captured
+pivot can be removed when one of these facts is true:
+
+- a deletion-buffer marker is committed and older than `Global_Min_STS`
+- the captured table root is older than `Global_Min_STS`, the row id is below
+  the captured pivot, and the captured `ColumnBlockIndex` proves the row id is
+  absent
+- the captured table root is older than `Global_Min_STS`, the row id is below
+  the captured pivot, and the captured cold LWC row still exists but its current
+  indexed values encode to a different scanned MemIndex key
+
+The last case covers committed key changes for cold rows: the row still exists,
+but the scanned delete overlay no longer protects the row's current secondary
+key. If the captured cold row still owns the same encoded key, cleanup retains
+the overlay unless whole-row deletion is proven. Hot row-page key-obsolescence
+proof remains transaction index GC's job because it needs row-page undo-chain
+visibility.
+
+A matching stale cold entry may still exist in the captured `DiskTree` after a
+row-deletion overlay is removed. That is safe because normal row/deletion
+visibility checks filter the row; `DiskTree` mutation remains checkpoint-owned.
+
+Invalid cleanup proofs:
+
+- deletion-buffer absence
+- `row_id < pivot_row_id` by itself
+- a `RowLocation::NotFound` result from a moving current root
+- the existence of a newer `DiskTree` root not captured with the table snapshot
+- hot row-page key mismatch without transaction index GC's row-page proof
+
+Cleanup removes scanned entries with encoded compare-delete operations that
+also check the expected row id or delete-bit state. If an entry changed after
+the scan, cleanup retains it.
+
+## DiskTree And CoW Roots
+
+`DiskTree` roots are published as companion state of table checkpoint and
+deletion checkpoint. Old `DiskTree` pages become reclaimable only after the
+table-file CoW root that references them is no longer reachable by active
+readers. Root reachability GC is separate from `MemIndex` cleanup.
+
+The same root-reachability proof is the forward reclaim mechanism for
+user-table metadata blocks, `ColumnBlockIndex` nodes, replacement LWC blocks,
+external deletion blob pages, and secondary-index `DiskTree` pages. Checkpoint
+uses a runtime root `effective_ts`, allocated after table-root publication, to
+prove that no active transaction can still have observed a root displaced before
+that publication. Once `effective_ts < Global_Min_Active_STS`, checkpoint can
+rebuild the mutable root's allocation map from the current active root and the
+mutable root about to be published. The current meta-block format does not
+persist an obsolete-block side list; root reachability and the rebuilt
+allocation map are the reclaim contract.
+
+`catalog.mtb` uses the same rebuilt allocation-map contract but a different
+proof boundary. Catalog runtime reads are cache-first, and checkpoint
+publication is serialized, so catalog block reclamation traces only the
+to-be-committed mutable catalog root when catalog file blocks were rewritten.
+That reachability set includes the super block, final catalog meta block,
+catalog logical-table `ColumnBlockIndex` nodes, referenced LWC blocks, and
+external deletion blob pages. Metadata-only catalog checkpoints skip the trace
+and reclaim only the displaced meta block. Catalog reclamation does not trace
+secondary `DiskTree` roots because catalog logical tables do not persist them
+in `catalog.mtb`.
+
+Recovery can apply a simpler reachability rule: after restart there are no
+active transactions, so blocks unreachable from the selected latest valid root
+are reclaimable once recovery has validated and installed that root.
+
+## Deletion Buffer
+
+The deletion buffer tracks tombstones for persisted column-store rows. A marker
+is globally purgeable only after its delete timestamp is committed and older
+than `Global_Min_STS`.
+
+Deletion-buffer absence is deliberately not a general proof. Some hot-origin
+secondary-index overlays never had a cold delete marker, and a missing marker
+does not prove that every active snapshot can ignore the old row/key owner.
+
+## Summary
+
+Use the narrowest proof owned by the component being collected:
+
+- transaction purge uses `Global_Min_STS` and undo/index-undo ownership
+- row-page GC uses row undo-chain visibility
+- runtime unique-key links use the undo GC horizon
+- `MemIndex` cleanup uses captured checkpoint roots plus deletion proof
+- user-table table-file, LWC replacement, `ColumnBlockIndex`, and `DiskTree`
+  page GC use table-file CoW root reachability

@@ -1,0 +1,453 @@
+use super::libaio_abi::{
+    io_context_t, io_destroy, io_event, io_getevents, io_iocb_cmd, io_setup, io_submit, iocb,
+};
+use super::{BackendToken, IOBackend, IOBackendStatsHandle, IOKind, Operation, StdIoResult};
+use crate::error::{ConfigError, IoError, Result, StorageOp};
+use error_stack::Report;
+use libc::{EAGAIN, EINTR, c_long};
+use std::collections::VecDeque;
+use std::io;
+use std::time::Instant;
+
+/// Concrete libaio context used by the current storage-engine backend.
+///
+/// This type implements the generic [`IOBackend`] contract used by the storage
+/// IO schedulers.
+pub(crate) struct LibaioBackend {
+    ctx: io_context_t,
+    max_events: usize,
+    stats: IOBackendStatsHandle,
+}
+
+// SAFETY: shared references only pass the opaque kernel context to libaio
+// submit/wait syscalls and access atomics-backed stats; mutable backend state
+// lives in the kernel or behind atomics, with no thread-affine Rust data.
+unsafe impl Sync for LibaioBackend {}
+// SAFETY: `LibaioBackend` stores only the opaque kernel-owned `io_context_t`,
+// a plain `usize`, and atomics-backed stats state, so moving it between
+// threads does not invalidate any Rust-side aliasing or ownership invariants.
+unsafe impl Send for LibaioBackend {}
+
+impl LibaioBackend {
+    /// Create a new libaio context with max events(io depth).
+    #[inline]
+    pub(crate) fn new(max_events: usize) -> Result<Self> {
+        if max_events == 0 || max_events > i32::MAX as usize {
+            return Err(Report::new(ConfigError::InvalidIoDepth)
+                .attach(format!("max_events={max_events}"))
+                .into());
+        }
+        let mut ctx = std::ptr::null_mut();
+        // SAFETY: `ctx` points to writable storage for the kernel-owned libaio
+        // context handle, and the return code is checked before constructing
+        // the Rust backend wrapper.
+        unsafe {
+            match io_setup(max_events as i32, &mut ctx) {
+                0 => Ok(LibaioBackend {
+                    ctx,
+                    max_events,
+                    stats: IOBackendStatsHandle::default(),
+                }),
+                ret => {
+                    let err = io::Error::from_raw_os_error(-ret);
+                    Err(IoError::report_with_op(StorageOp::BackendSetup, err).into())
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn stats_handle(&self) -> IOBackendStatsHandle {
+        self.stats.clone()
+    }
+
+    /// Submit IO requests with limit.
+    /// Submit count will be returned, and caller need to take
+    /// care of cleaning the input slice.
+    #[inline]
+    fn submit_limit(&self, reqs: &[*mut iocb], limit: usize) -> usize {
+        if reqs.is_empty() || limit == 0 {
+            return 0;
+        }
+        let batch_size = limit.min(reqs.len());
+        let ret = io_submit_impl(self.ctx, batch_size as c_long, reqs.as_ptr() as *mut _);
+        if ret < 0 {
+            let errcode = -ret;
+            if errcode == EAGAIN {
+                return 0;
+            }
+            panic!(
+                "io_submit returns error code {errcode}: batch_size={batch_size} limit={limit} reqs_len={}",
+                reqs.len()
+            );
+        }
+        ret as usize
+    }
+
+    /// Wait until at least the requested number of IO operations finish.
+    #[inline]
+    fn wait_at_least_with_attempts(
+        &self,
+        events: &mut [io_event],
+        min_nr: usize,
+    ) -> (usize, Vec<(BackendToken, StdIoResult<usize>)>) {
+        let max_nwait = events.len();
+        let mut wait_calls = 0;
+        let count = loop {
+            wait_calls += 1;
+            let ret = io_getevents_impl(
+                self.ctx,
+                min_nr as c_long,
+                max_nwait as c_long,
+                events.as_mut_ptr(),
+            );
+            if ret < 0 {
+                let errcode = -ret;
+                if errcode == EINTR {
+                    continue;
+                }
+                panic!("io_getevents returns error code {errcode}");
+            }
+            break ret as usize;
+        };
+        assert!(
+            count != 0,
+            "io_getevents with min_nr=1 and timeout=None should not return 0"
+        );
+        let mut completed = Vec::with_capacity(count);
+        for ev in &mut events[..count] {
+            let res = if ev.res >= 0 {
+                Ok(ev.res as usize)
+            } else {
+                let err = io::Error::from_raw_os_error(-ev.res as i32);
+                Err(err)
+            };
+            completed.push((BackendToken::from_raw(ev.data), res));
+        }
+        (wait_calls, completed)
+    }
+}
+
+#[inline]
+fn io_submit_impl(ctx: io_context_t, nr: c_long, ios: *mut *mut iocb) -> i32 {
+    #[cfg(test)]
+    {
+        if let Some(hook) = tests::current_io_submit_hook() {
+            return hook(ctx, nr, ios);
+        }
+    }
+    // SAFETY: the caller forwards the live libaio context, request count, and
+    // pointer array exactly as required by `io_submit`.
+    unsafe { io_submit(ctx, nr, ios) }
+}
+
+#[inline]
+fn io_getevents_impl(ctx: io_context_t, min_nr: c_long, nr: c_long, events: *mut io_event) -> i32 {
+    #[cfg(test)]
+    {
+        if let Some(hook) = tests::current_io_getevents_hook() {
+            return hook(ctx, min_nr, nr, events);
+        }
+    }
+    // SAFETY: the caller provides a live libaio context plus an output buffer
+    // large enough for `nr` events, and uses the null timeout for blocking wait.
+    unsafe { io_getevents(ctx, min_nr, nr, events, std::ptr::null_mut()) }
+}
+
+impl Drop for LibaioBackend {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.ctx` is the live libaio context originally created by
+        // `io_setup`, and drop is the unique point that destroys it.
+        unsafe {
+            assert_eq!(io_destroy(self.ctx), 0);
+        }
+    }
+}
+
+/// Backend-owned libaio staging buffer for one worker.
+///
+/// This stores the pointer-array layout required by `io_submit` while keeping
+/// that ABI detail out of the scheduler contract.
+pub(crate) struct LibaioSubmitBatch {
+    staged: VecDeque<*mut iocb>,
+    prefix: Vec<*mut iocb>,
+}
+
+// SAFETY: the batch only stores raw pointers to prepared `iocb` objects owned
+// by the worker's inflight table. The whole batch is moved together with that
+// worker onto a single IO thread.
+unsafe impl Send for LibaioSubmitBatch {}
+
+impl IOBackend for LibaioBackend {
+    type Prepared = Box<iocb>;
+    type SubmitBatch = LibaioSubmitBatch;
+    type Events = Box<[io_event]>;
+
+    #[inline]
+    fn max_events(&self) -> usize {
+        self.max_events
+    }
+
+    #[inline]
+    fn new_submit_batch(&self) -> Self::SubmitBatch {
+        LibaioSubmitBatch {
+            staged: VecDeque::with_capacity(self.max_events),
+            prefix: Vec::with_capacity(self.max_events),
+        }
+    }
+
+    #[inline]
+    fn new_events(&self) -> Self::Events {
+        vec![io_event::default(); self.max_events].into_boxed_slice()
+    }
+
+    #[inline]
+    fn prepare(&mut self, token: BackendToken, operation: &mut Operation) -> Self::Prepared {
+        let mut iocb = iocb::boxed();
+        iocb.aio_fildes = operation.fd() as u32;
+        iocb.aio_lio_opcode = match operation.kind() {
+            IOKind::Read => io_iocb_cmd::IO_CMD_PREAD as u16,
+            IOKind::Write => io_iocb_cmd::IO_CMD_PWRITE as u16,
+        };
+        iocb.aio_reqprio = 0;
+        iocb.buf = operation.as_mut_ptr();
+        iocb.count = operation.len() as u64;
+        iocb.offset = operation.offset() as u64;
+        iocb.flags = 0;
+        iocb.data = token.raw();
+        iocb
+    }
+
+    #[inline]
+    fn push_prepared(&mut self, batch: &mut Self::SubmitBatch, prepared: &mut Self::Prepared) {
+        batch.staged.push_back(prepared.as_mut_ptr());
+    }
+
+    #[inline]
+    fn submit_batch(&mut self, batch: &mut Self::SubmitBatch, limit: usize) -> usize {
+        if batch.staged.is_empty() || limit == 0 {
+            return 0;
+        }
+        let start = Instant::now();
+        batch.prefix.clear();
+        batch
+            .prefix
+            .extend(batch.staged.iter().take(limit).copied());
+        let submit_count = self.submit_limit(&batch.prefix, limit);
+        self.stats
+            .record_submit_and_wait(1, start.elapsed().as_nanos() as usize);
+        self.stats.record_submitted_ops(submit_count);
+        if submit_count != 0 {
+            batch.staged.drain(0..submit_count);
+        }
+        submit_count
+    }
+
+    #[inline]
+    fn wait_at_least(
+        &mut self,
+        events: &mut Self::Events,
+        min_nr: usize,
+    ) -> Vec<(BackendToken, StdIoResult<usize>)> {
+        let start = Instant::now();
+        let (wait_calls, completed) = self.wait_at_least_with_attempts(events, min_nr);
+        self.stats
+            .record_submit_and_wait(wait_calls, start.elapsed().as_nanos() as usize);
+        self.stats.record_wait_completions(completed.len());
+        completed
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::file::{FixedSizeBufferFreeList, SparseFile, UNTRACKED_FILE_ID};
+    use crate::io::{IOBuf, IOSubmission, SubmissionDriver};
+    use libc::EAGAIN;
+    use std::os::fd::AsRawFd;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    pub(crate) type IoSubmitHook = fn(io_context_t, c_long, *mut *mut iocb) -> i32;
+    pub(crate) type IoGeteventsHook = fn(io_context_t, c_long, c_long, *mut io_event) -> i32;
+
+    static IO_SUBMIT_HOOK: Mutex<Option<IoSubmitHook>> = Mutex::new(None);
+    static IO_GETEVENTS_HOOK: Mutex<Option<IoGeteventsHook>> = Mutex::new(None);
+    static IO_GETEVENTS_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline]
+    pub(super) fn current_io_submit_hook() -> Option<IoSubmitHook> {
+        *IO_SUBMIT_HOOK.lock().unwrap()
+    }
+
+    #[inline]
+    pub(crate) fn set_io_submit_hook(hook: Option<IoSubmitHook>) -> Option<IoSubmitHook> {
+        let mut guard = IO_SUBMIT_HOOK.lock().unwrap();
+        std::mem::replace(&mut *guard, hook)
+    }
+
+    #[inline]
+    pub(super) fn current_io_getevents_hook() -> Option<IoGeteventsHook> {
+        *IO_GETEVENTS_HOOK.lock().unwrap()
+    }
+
+    #[inline]
+    pub(crate) fn set_io_getevents_hook(hook: Option<IoGeteventsHook>) -> Option<IoGeteventsHook> {
+        let mut guard = IO_GETEVENTS_HOOK.lock().unwrap();
+        std::mem::replace(&mut *guard, hook)
+    }
+
+    #[test]
+    fn test_aio_file_extend() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("aio_file2.txt");
+        let file_path = file_path.to_string_lossy().into_owned();
+        let file = SparseFile::create_or_trunc(&file_path, 1024 * 1024, UNTRACKED_FILE_ID).unwrap();
+        let (logical_size, allocated_size) = file.size().unwrap();
+        println!("file created, logical size={logical_size}, allocated size={allocated_size}");
+        assert_eq!(logical_size, 1024 * 1024);
+        assert_eq!(allocated_size, 0);
+        file.extend_to(1024 * 1024 * 2).unwrap();
+        let (logical_size, allocated_size) = file.size().unwrap();
+        println!("file grown, logical size={logical_size}, allocated_size={allocated_size}");
+        assert_eq!(logical_size, 2 * 1024 * 1024);
+        assert_eq!(allocated_size, 0);
+        drop(file);
+    }
+
+    #[test]
+    fn test_submission_driver_with_libaio_backend() {
+        let ctx = LibaioBackend::new(16).unwrap();
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("aio_file3.txt");
+        let file_path = file_path.to_string_lossy().into_owned();
+        let file = SparseFile::create_or_trunc(&file_path, 1024 * 1024, UNTRACKED_FILE_ID).unwrap();
+
+        let buf_free_list = FixedSizeBufferFreeList::new(4096, 4, 4);
+        let mut driver = SubmissionDriver::new(ctx);
+
+        let mut buf = buf_free_list.pop(false);
+        buf.reset();
+        let data = b"hello, world";
+        buf.truncate(data.len());
+        buf.data_mut().copy_from_slice(data);
+
+        assert!(
+            driver
+                .push(Submission {
+                    kind: IOKind::Write,
+                    operation: Operation::pwrite_owned(file.as_raw_fd(), 0, buf),
+                })
+                .is_ok()
+        );
+        assert_eq!(driver.submit_ready(), 1);
+        let completed = driver.wait_one();
+        assert_eq!(completed.submission.kind, IOKind::Write);
+        assert_eq!(completed.result.unwrap(), 4096);
+
+        let mut read_buf = buf_free_list.pop(false);
+        read_buf.reset();
+        assert!(
+            driver
+                .push(Submission {
+                    kind: IOKind::Read,
+                    operation: Operation::pread_owned(file.as_raw_fd(), 0, read_buf),
+                })
+                .is_ok()
+        );
+        assert_eq!(driver.submit_ready(), 1);
+        let completed = driver.wait_one();
+        assert_eq!(completed.submission.kind, IOKind::Read);
+        assert_eq!(completed.result.unwrap(), 4096);
+        let buf = completed.submission.operation.buf().unwrap();
+        assert_eq!(&buf.as_bytes()[..data.len()], data);
+    }
+
+    #[test]
+    fn test_submit_limit_eagain_no_panic() {
+        let ctx = LibaioBackend::new(32).unwrap();
+        let previous = set_io_submit_hook(Some(|_, _, _| -EAGAIN));
+        let iocb = iocb::boxed();
+        let reqs = vec![iocb.as_mut_ptr()];
+        let submit_count = ctx.submit_limit(&reqs, 1);
+        set_io_submit_hook(previous);
+        assert_eq!(submit_count, 0);
+    }
+
+    #[test]
+    fn test_libaio_backend_rejects_zero_depth_as_config_error() {
+        let err = match LibaioBackend::new(0) {
+            Ok(_) => panic!("expected invalid io depth"),
+            Err(err) => err,
+        };
+        assert!(err.is_kind(crate::error::ErrorKind::Config));
+        assert_eq!(
+            err.report()
+                .downcast_ref::<crate::error::ConfigError>()
+                .copied(),
+            Some(crate::error::ConfigError::InvalidIoDepth)
+        );
+    }
+
+    #[test]
+    fn test_wait_at_least_stats_count_eintr_retries() {
+        fn eintr_then_one_completion(
+            _ctx: io_context_t,
+            min_nr: c_long,
+            nr: c_long,
+            events: *mut io_event,
+        ) -> i32 {
+            assert_eq!(min_nr, 1);
+            assert!(nr >= 1);
+            let call = IO_GETEVENTS_CALLS.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return -EINTR;
+            }
+            assert_eq!(call, 1);
+            // SAFETY: the hook only writes one completion into the caller-provided
+            // event buffer after asserting there is room for at least one entry.
+            unsafe {
+                (*events).data = BackendToken::new(7, 3).raw();
+                (*events).obj = std::ptr::null_mut();
+                (*events).res = 4096;
+                (*events).res2 = 0;
+            }
+            1
+        }
+
+        let mut backend = LibaioBackend::new(32).unwrap();
+        let mut events = backend.new_events();
+        let token = BackendToken::new(7, 3);
+
+        IO_GETEVENTS_CALLS.store(0, Ordering::SeqCst);
+        let previous = set_io_getevents_hook(Some(eintr_then_one_completion));
+        let baseline = backend.stats_handle().snapshot();
+        let completions = <LibaioBackend as IOBackend>::wait_at_least(&mut backend, &mut events, 1);
+        set_io_getevents_hook(previous);
+
+        assert_eq!(IO_GETEVENTS_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].0, token);
+        match &completions[0].1 {
+            Ok(len) => assert_eq!(*len, 4096),
+            Err(err) => panic!("expected successful completion, got error: {err}"),
+        }
+
+        let delta = backend.stats_handle().snapshot().delta_since(baseline);
+        assert_eq!(delta.submit_and_wait_calls, 2);
+        assert_eq!(delta.wait_completions, 1);
+    }
+
+    struct Submission {
+        kind: IOKind,
+        operation: Operation,
+    }
+
+    impl IOSubmission for Submission {
+        fn operation(&mut self) -> &mut Operation {
+            &mut self.operation
+        }
+    }
+}

@@ -1,0 +1,1261 @@
+use crate::DiskPool;
+use crate::catalog::{Catalog, CatalogCheckpointScanConfig, TableCache};
+use crate::component::{Component, ComponentRegistry, IndexPool, MemPool, MetaPool, ShelfScope};
+use crate::conf::TrxSysConfig;
+use crate::engine::EngineRef;
+use crate::error::{CompletionErrorKind, Error, FatalError, FatalResult, InternalError, Result};
+use crate::file::fs::FileSystem;
+use crate::file::table_file::{MutableTableFile, OldRoot, TableFile};
+use crate::id::TrxID;
+use crate::io::Completion;
+use crate::quiescent::{QuiescentBox, QuiescentGuard, SyncQuiescentGuard};
+use crate::session::{SessionState, TrxAttachment};
+use crate::thread;
+use crate::trx::group::Commit;
+use crate::trx::log::{LOG_HEADER_PAGES, RedoLog};
+use crate::trx::log_replay::MmapLogReader;
+use crate::trx::purge::{DroppedTableFileDeleteItem, DroppedTableQueue, Purge, TableRootQueue};
+use crate::trx::redo::RedoLogs;
+use crate::trx::sys_trx::SysTrx;
+use crate::trx::{
+    FailedPrecommitCleanupJob, FailedPrecommitReason, FatalRollbackRetention, MAX_SNAPSHOT_TS,
+    MIN_ACTIVE_TRX_ID, MIN_SNAPSHOT_TS, PreparedTrx, StartedTransaction, Transaction,
+    TrxCleanupJob, TrxCleanupReason, TrxCompletionClaim, TrxEntry, TrxEntryState, TrxInner,
+};
+use crossbeam_utils::CachePadded;
+use error_stack::Report;
+use flume::{Receiver, Sender};
+use parking_lot::Mutex;
+use std::mem;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
+
+pub(crate) const GC_BUCKETS: usize = 64;
+
+/// TransactionSystem controls lifecycle of all transactions.
+///
+/// 1. Transaction begin:
+///    a) Generate STS and TrxID.
+///    b) Put it into active transaction list.
+///
+/// 2. Transaction pre-commmit:
+///    a) Generate CTS.
+///    b) Put it into precommit transaction list.
+///
+/// Note 1: Before pre-commit, the transaction should serialize its redo log to binary
+/// because group commit is single-threaded and the serialization may require
+/// much CPU and slow down the log writer. So each transaction
+///
+/// Note 2: In this phase, transaction is still in active transaction list.
+/// Only when redo log is persisted, we can move it from active list to committed list.
+/// One optimization is Early Lock Release, which unlock all row-locks(backfill CTS to undo)
+/// and move it to committed list. This can improve performance because it does not wait
+/// log writer to fsync. But final-commit step must wait for additional transaction dependencies,
+/// to ensure any previous dependent transaction's log are already persisted.
+/// Currently, we do NOT apply this optimization.
+///
+/// 3. Transaction group-commit:
+///
+/// A single-threaded log writer is responsible for persisting redo logs.
+/// It also notify all transactions in group commit to check if log has been persisted.
+///
+/// 4. Transaction final-commit:
+///
+/// TrxID in all undo log entries of current transaction should be updated to CTS after the
+/// transaction reaches its ordered commit barrier. Durability-required transactions reach that
+/// barrier after redo persistence; no-log runtime-effect transactions reach it through the same
+/// group ordering without publishing a recovery-visible timestamp carrier.
+/// As undo logs are maintained purely in memory, we can use shared pointer with atomic variable
+/// to perform very fast CTS backfill.
+pub(crate) struct TransactionSystem {
+    /// A sequence to generate snapshot timestamp(abbr. sts) and commit timestamp(abbr. cts).
+    /// They share the same sequence and start from 1.
+    /// The two timestamps are used to identify which version of data a transaction should see.
+    /// Transaction id is derived from snapshot timestamp with highest bit set to 1.
+    ///
+    /// trx_id range: (1<<63)+1 to uint::MAX-1
+    /// sts range: 1 to 1<<63
+    /// cts range: 1 to 1<<63
+    pub(super) ts: CachePadded<AtomicU64>,
+    /// Global visible snapshot timestamp.
+    /// It's updated by purge coordination after cleaning out-of-date version chains.
+    ///
+    /// Data associated with smaller timestamp will be always visible to all transactions.
+    global_visible_sts: CachePadded<AtomicU64>,
+    /// Single canonical redo log stream.
+    pub(super) redo_log: CachePadded<RedoLog>,
+    /// Transaction system configuration.
+    pub(super) config: CachePadded<TrxSysConfig>,
+    /// Catalog of the database.
+    pub(crate) catalog: CachePadded<QuiescentGuard<Catalog>>,
+    /// Table file facade used by background dropped-table cleanup.
+    pub(super) table_fs: CachePadded<QuiescentGuard<FileSystem>>,
+    /// Wakeup channel for purge coordination.
+    pub(super) purge_tx: CachePadded<Sender<Purge>>,
+    /// Transaction cleanup queue for abandoned and mandatory rollback work.
+    cleanup_tx: CachePadded<Sender<TrxCleanupMessage>>,
+    /// Swapped table roots retained until post-publish readers drain.
+    pub(super) table_roots: CachePadded<Mutex<TableRootQueue>>,
+    /// Dropped table runtime and file cleanup queues.
+    pub(super) dropped_tables: CachePadded<Mutex<DroppedTableQueue>>,
+    /// Storage-runtime poison flag for fatal storage background or durability failures.
+    storage_poisoned: CachePadded<AtomicBool>,
+    /// First fatal storage reason that poisoned runtime admission.
+    storage_poison_err: CachePadded<Mutex<Option<FatalError>>>,
+    /// Rollback payloads retained after fatal rollback cleanup failure.
+    ///
+    /// Poisoning stops future admitted work, but row-version maps can already
+    /// contain raw references into row undo owned by a transaction payload.
+    /// Fatal rollback failures move those payloads here so reachable
+    /// `RowUndoRef`s remain valid until component teardown drops the engine.
+    fatal_rollback_retention: CachePadded<Mutex<Vec<FatalRollbackRetention>>>,
+}
+
+pub(crate) struct TransactionSystemWorkers;
+
+pub(crate) struct TransactionSystemWorkersOwned {
+    pub(crate) trx_sys: SyncQuiescentGuard<TransactionSystem>,
+    workers: TransactionBackgroundWorkers,
+    pub(crate) shutdown_started: AtomicBool,
+}
+
+pub(crate) struct TransactionBackgroundWorkers {
+    purge_tx: Sender<Purge>,
+    cleanup_tx: Sender<TrxCleanupMessage>,
+    log_thread: Mutex<Option<JoinHandle<()>>>,
+    purge_threads: Mutex<Vec<JoinHandle<()>>>,
+    cleanup_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl TransactionSystemWorkersOwned {
+    #[inline]
+    pub(crate) fn new(
+        trx_sys: SyncQuiescentGuard<TransactionSystem>,
+        purge_tx: Sender<Purge>,
+        cleanup_tx: Sender<TrxCleanupMessage>,
+        log_thread: JoinHandle<()>,
+        purge_threads: Vec<JoinHandle<()>>,
+        cleanup_thread: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            trx_sys,
+            workers: TransactionBackgroundWorkers {
+                purge_tx,
+                cleanup_tx,
+                log_thread: Mutex::new(Some(log_thread)),
+                purge_threads: Mutex::new(purge_threads),
+                cleanup_thread: Mutex::new(Some(cleanup_thread)),
+            },
+            shutdown_started: AtomicBool::new(false),
+        }
+    }
+}
+
+impl TransactionBackgroundWorkers {
+    #[inline]
+    fn shutdown(&self, trx_sys: &TransactionSystem) {
+        let redo_log = &*trx_sys.redo_log;
+
+        // This shutdown order is a correctness contract, not only a resource
+        // cleanup preference. Redo owns the final commit/fail-precommit outcome
+        // after group-commit handoff, cleanup owns rollback-capable failed
+        // precommit payloads, and purge owns committed-payload GC analysis.
+        // Changing this sequence can drop or strand transaction-owned undo that
+        // MVCC structures may still reference.
+
+        // First close group-commit admission and wake redo. Any transaction
+        // already accepted by group commit must still reach one terminal owner:
+        // successful ordered completion hands committed payloads to purge, and
+        // failed ordered completion hands rollback payloads to cleanup.
+        {
+            let mut group_commit_g = redo_log.group_commit.lock();
+            group_commit_g.close(FailedPrecommitReason::Shutdown);
+            group_commit_g.queue.push_back(Commit::Shutdown);
+            redo_log.group_commit.notify_one();
+        }
+
+        // Join redo before stopping cleanup or purge. After this point no new
+        // committed-payload handoff and no new failed-precommit cleanup job can
+        // be produced by redo.
+        if let Some(handle) = self.log_thread.lock().take() {
+            handle.join().unwrap();
+        }
+
+        // Cleanup can update GC bucket state while rolling back failed,
+        // terminal, or abandoned transactions. Stop it only after redo has
+        // finished producing failed-precommit jobs, and join it before purge
+        // shutdown so purge does not exit while cleanup can still move the GC
+        // horizon.
+        let _ = self.cleanup_tx.send(TrxCleanupMessage::Stop);
+        if let Some(handle) = self.cleanup_thread.lock().take() {
+            handle.join().unwrap();
+        }
+
+        // Purge receives non-lossy committed-payload batches from redo. Its
+        // stop marker is sent after redo and cleanup have joined, so messages
+        // accepted before shutdown are recorded before the coordinator exits.
+        // The purge coalescer treats Stop as terminal and may skip a final scan,
+        // so this ordering is not optional: there must be no later committed
+        // handoff behind Stop.
+        let _ = self.purge_tx.send(Purge::Stop);
+        let purge_threads = { std::mem::take(&mut *self.purge_threads.lock()) };
+        for handle in purge_threads {
+            handle.join().unwrap();
+        }
+
+        // Close the active redo file last. Redo has stopped using it, and
+        // cleanup/purge have finished the in-memory ownership transitions that
+        // depend on ordered completion.
+        let mut group_commit_g = redo_log.group_commit.lock();
+        if let Some(log_file) = group_commit_g.log_file.take() {
+            drop(log_file);
+        }
+    }
+}
+
+/// Message consumed by the single transaction cleanup worker.
+///
+/// The worker serializes cleanup that cannot be performed from `Drop`, from
+/// user-cancellable terminal futures, or from the log thread. `Stop` is a
+/// drain barrier, not an immediate cancellation: after it is received, the
+/// worker runs any messages already pending behind the marker before exiting.
+pub(crate) enum TrxCleanupMessage {
+    /// Best-effort rollback for a dropped or shutdown-discovered active transaction.
+    Job(TrxCleanupJob),
+    /// Mandatory rollback for an explicit terminal rollback claim.
+    TerminalRollback(Box<TerminalRollbackCleanupJob>),
+    /// Mandatory rollback for transactions that reached precommit but cannot commit.
+    FailedPrecommit(FailedPrecommitCleanupJob),
+    /// Shutdown marker consumed after the log thread can no longer enqueue cleanup.
+    Stop,
+}
+
+pub(crate) struct TransactionSystemQueues {
+    pub(crate) purge_tx: Sender<Purge>,
+    pub(crate) cleanup_tx: Sender<TrxCleanupMessage>,
+}
+
+impl TransactionSystem {
+    #[inline]
+    pub(crate) fn new(
+        config: TrxSysConfig,
+        catalog: QuiescentGuard<Catalog>,
+        table_fs: QuiescentGuard<FileSystem>,
+        redo_log: CachePadded<RedoLog>,
+        initial_ts: TrxID,
+        queues: TransactionSystemQueues,
+        initial_file_deletes: Vec<DroppedTableFileDeleteItem>,
+    ) -> Self {
+        debug_assert!((MIN_SNAPSHOT_TS..MAX_SNAPSHOT_TS).contains(&initial_ts));
+        TransactionSystem {
+            ts: CachePadded::new(AtomicU64::new(initial_ts.as_u64())),
+            global_visible_sts: CachePadded::new(AtomicU64::new(initial_ts.as_u64())),
+            redo_log,
+            config: CachePadded::new(config),
+            catalog: CachePadded::new(catalog),
+            table_fs: CachePadded::new(table_fs),
+            purge_tx: CachePadded::new(queues.purge_tx),
+            cleanup_tx: CachePadded::new(queues.cleanup_tx),
+            table_roots: CachePadded::new(Mutex::new(TableRootQueue::default())),
+            dropped_tables: CachePadded::new(Mutex::new(DroppedTableQueue::from_file_deletes(
+                initial_file_deletes,
+            ))),
+            storage_poisoned: CachePadded::new(AtomicBool::new(false)),
+            storage_poison_err: CachePadded::new(Mutex::new(None)),
+            fatal_rollback_retention: CachePadded::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Returns the first fatal storage poison error, if runtime admission has been poisoned.
+    ///
+    /// Poison is an admission barrier, not a shutdown mechanism. It prevents new
+    /// foreground/system work from entering paths that depend on durable
+    /// consistency, while the engine owner remains responsible for the normal
+    /// explicit shutdown sequence.
+    #[inline]
+    pub(crate) fn storage_poison_error(&self) -> Option<Report<FatalError>> {
+        if !self.storage_poisoned.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.storage_poison_err.lock();
+        debug_assert!(
+            guard.is_some(),
+            "storage poison flag published before poison error was recorded"
+        );
+        guard.as_ref().copied().map(Report::new)
+    }
+
+    /// Returns `Err` once a fatal storage failure poisoned runtime admission.
+    ///
+    /// Call this at work-admission boundaries. Background worker shutdown must
+    /// not call it, because shutdown must remain available after the runtime has
+    /// already been poisoned.
+    #[inline]
+    pub(crate) fn ensure_runtime_healthy(&self) -> FatalResult<()> {
+        match self.storage_poison_error() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Records the first fatal storage poison reason and returns a fresh poison error.
+    ///
+    /// The first caller wins: later poison attempts keep returning the already
+    /// recorded reason. The reason is stored before the atomic flag is published
+    /// so a thread that observes `storage_poisoned == true` can immediately load
+    /// a meaningful error. This method intentionally does not wake or stop worker
+    /// threads; callers that hit an unrecoverable background failure should
+    /// return from their worker loop after poisoning.
+    #[inline]
+    pub(crate) fn poison_storage(&self, reason: FatalError) -> Report<FatalError> {
+        {
+            let mut guard = self.storage_poison_err.lock();
+            if guard.is_none() {
+                *guard = Some(reason);
+            }
+        }
+        self.storage_poisoned.swap(true, Ordering::AcqRel);
+        self.storage_poison_error().unwrap_or_else(|| {
+            Report::new(FatalError::Poisoned).attach(format!("poisoned_by={reason}"))
+        })
+    }
+
+    /// Retain undo/effect ownership after rollback can no longer finish safely.
+    ///
+    /// This is only for fatal rollback access failures after storage has been
+    /// poisoned. It is not a retry queue: retention is the memory-lifetime
+    /// guarantee for raw row-undo pointers that may still be reachable from
+    /// in-memory row-version chains.
+    #[inline]
+    pub(in crate::trx) fn retain_fatal_rollback(&self, retention: FatalRollbackRetention) {
+        if retention.is_empty() {
+            return;
+        }
+        self.fatal_rollback_retention.lock().push(retention);
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn fatal_rollback_retention_len(&self) -> usize {
+        self.fatal_rollback_retention.lock().len()
+    }
+
+    /// Mark a user-table root publication effective and retain the swapped root.
+    ///
+    /// The fence timestamp is allocated after the active-root pointer has
+    /// already been swapped. It is installed on the new active root as the
+    /// runtime-only reclamation boundary and also attached to the replaced root
+    /// guard. Any transaction that could have observed the old root must have
+    /// started before this fence, so purge can release the root once the global
+    /// active-snapshot horizon crosses it.
+    #[inline]
+    fn mark_published_table_root(
+        &self,
+        table_file: &Arc<TableFile>,
+        old_root: Option<OldRoot>,
+    ) -> TrxID {
+        let effective_ts = TrxID::new(self.ts.fetch_add(1, Ordering::SeqCst));
+        debug_assert!(effective_ts < MAX_SNAPSHOT_TS);
+        table_file.install_active_root_effective_ts(effective_ts);
+        if let Some(old_root) = old_root {
+            self.table_roots
+                .lock()
+                .push_retained(effective_ts, old_root);
+            self.request_table_root_retention_purge();
+        }
+        effective_ts
+    }
+
+    /// Publish one user-table file root and install its runtime effective fence.
+    #[inline]
+    pub(crate) async fn publish_table_file_root(
+        &self,
+        mutable_file: MutableTableFile,
+        root_ts: TrxID,
+        try_delete_if_fail: bool,
+    ) -> Result<Arc<TableFile>> {
+        let (table_file, old_root) = mutable_file.commit(root_ts, try_delete_if_fail).await?;
+        self.mark_published_table_root(&table_file, old_root);
+        Ok(table_file)
+    }
+
+    /// Create a new transaction.
+    #[inline]
+    pub(crate) fn begin_trx(
+        &self,
+        engine: &EngineRef,
+        session_state: &Arc<SessionState>,
+    ) -> StartedTransaction {
+        let redo_log = &*self.redo_log;
+        let gc_no = redo_log.next_gc_no();
+        let gc_bucket = &redo_log.gc_buckets[gc_no];
+        // Add to active sts list.
+        let mut g = gc_bucket.active_sts_list.lock();
+        // With bucket lock, we can make sure all transactions are ordered by STS.
+        let sts = TrxID::new(self.ts.fetch_add(1, Ordering::SeqCst));
+        let trx_id = TrxID::new(sts.as_u64() | (1 << 63));
+        debug_assert!(sts < MAX_SNAPSHOT_TS);
+        debug_assert!(trx_id >= MIN_ACTIVE_TRX_ID);
+        g.insert(sts);
+        if g.len() == 1 {
+            // Only when the previous list is empty, we should update min_active_sts
+            // as STS of current transaction.
+            // In this case, current value of min_active_sts should be MAX.
+            debug_assert!(
+                TrxID::new(gc_bucket.min_active_sts.load(Ordering::Relaxed)) == MAX_SNAPSHOT_TS
+            );
+            gc_bucket
+                .min_active_sts
+                .store(sts.as_u64(), Ordering::Relaxed);
+        }
+        drop(g); // release bucket lock.
+        let inner = TrxInner::new(trx_id, sts, gc_no, session_state.id());
+        let entry = TrxEntry::new(inner);
+        let handle = Transaction::new(engine.downgrade(), session_state.id(), trx_id, sts);
+        StartedTransaction { handle, entry }
+    }
+
+    #[inline]
+    pub(crate) fn begin_sys_trx(&self) -> SysTrx {
+        SysTrx {
+            redo: RedoLogs::default(),
+        }
+    }
+
+    /// Commit an active transaction.
+    /// The commit process is implemented as group commit.
+    /// If multiple transactions are being committed at the same time, one of them
+    /// will become leader of the commit group. Others become followers waiting for
+    /// leader to persist log and backfill CTS.
+    /// This strategy can largely reduce logging IO, therefore improve throughput.
+    #[inline]
+    pub(crate) async fn commit_transaction(&self, claim: TrxCompletionClaim) -> Result<TrxID> {
+        if let Err(err) = self.ensure_runtime_healthy() {
+            let completion = self.enqueue_terminal_rollback(claim, "rollback poisoned commit");
+            Self::wait_terminal_rollback(completion, "wait for poisoned commit rollback cleanup")
+                .await?;
+            return Err(err.into());
+        }
+        // Prepare redo log first, this may take some time,
+        // so keep it out of lock scope, and we can fill cts after the lock is held.
+        let (_entry, inner, attachment) = claim.into_parts();
+        inner.debug_assert_redo_invariants();
+        let redo_log = &*self.redo_log;
+        let prepared_trx = inner.prepare(attachment)?;
+        if !prepared_trx.require_ordered_commit() {
+            // No runtime effects means there is no CTS to publish and no commit
+            // order to preserve. Effects without redo still enter group commit
+            // because readers, sessions, and GC depend on ordered CTS backfill.
+            self.discard_unordered_prepared(prepared_trx);
+            return Ok(TrxID::new(0));
+        }
+        // start group commit
+        redo_log.commit(prepared_trx, self, &self.ts).await
+    }
+
+    #[inline]
+    pub(crate) fn commit_sys(&self, trx: SysTrx) -> Result<TrxID> {
+        self.ensure_runtime_healthy()?;
+        if trx.redo.is_empty() {
+            // System transaction does not hold any active start timestamp
+            // so we can just drop it if there is no change to replay.
+            return Ok(TrxID::new(0));
+        }
+        // System transactions use the no-wait piggyback flow intentionally.
+        // They publish internal
+        // state that becomes globally visible once the redo group commits, and
+        // they are not modeled as session-bound transactions that can later be
+        // rolled back through the normal user transaction API.
+        let prepared_trx = trx.prepare();
+        self.redo_log.commit_no_wait(prepared_trx, &self.ts)
+    }
+
+    /// Rollback active transaction.
+    #[inline]
+    pub(crate) async fn rollback_transaction(&self, claim: TrxCompletionClaim) -> Result<()> {
+        let completion = self.enqueue_terminal_rollback(claim, "rollback active transaction");
+        Self::wait_terminal_rollback(completion, "wait for terminal rollback cleanup").await
+    }
+
+    /// Queue terminal rollback cleanup and return the observer completion.
+    #[inline]
+    fn enqueue_terminal_rollback(
+        &self,
+        claim: TrxCompletionClaim,
+        operation: &'static str,
+    ) -> Arc<Completion<()>> {
+        let completion = Arc::new(Completion::new());
+        let job = TerminalRollbackCleanupJob {
+            claim,
+            completion: Arc::clone(&completion),
+            operation,
+        };
+        if let Err(err) = self
+            .cleanup_tx
+            .send(TrxCleanupMessage::TerminalRollback(Box::new(job)))
+        {
+            // The returned job owns an already-claimed terminal transaction.
+            // Do not drop, discard, or run it from this caller. A closed
+            // receiver means the cleanup-worker lifetime invariant is broken,
+            // so leak the payload and fail at that boundary.
+            mem::forget(err.0);
+            panic!("terminal rollback cleanup receiver closed before transaction-system shutdown");
+        }
+        completion
+    }
+
+    #[inline]
+    async fn wait_terminal_rollback(
+        completion: Arc<Completion<()>>,
+        operation: &'static str,
+    ) -> Result<()> {
+        match completion.wait_result().await {
+            Ok(()) => Ok(()),
+            Err(report) => match *report.current_context() {
+                CompletionErrorKind::Fatal(reason) => Err(Report::new(reason)
+                    .attach(format!("{operation}: terminal rollback cleanup failed"))
+                    .into()),
+                _ => Err(Error::from_completion_report(report, operation)),
+            },
+        }
+    }
+
+    /// Rollback an abandoned transaction claimed by cleanup.
+    #[inline]
+    pub(crate) async fn cleanup_abandoned_transaction(
+        &self,
+        claim: TrxCompletionClaim,
+    ) -> Result<()> {
+        self.rollback_claim(claim, "cleanup abandoned transaction")
+            .await
+    }
+
+    #[inline]
+    async fn rollback_claim(
+        &self,
+        claim: TrxCompletionClaim,
+        operation: &'static str,
+    ) -> Result<()> {
+        let (entry, mut inner, attachment) = claim.into_parts();
+        self.rollback_inner(entry.as_ref(), &mut inner, &attachment, operation)
+            .await
+    }
+
+    #[inline]
+    async fn rollback_inner(
+        &self,
+        entry: &TrxEntry,
+        inner: &mut TrxInner,
+        attachment: &TrxAttachment,
+        _operation: &'static str,
+    ) -> Result<()> {
+        let sts = inner.sts();
+        let gc_no = inner.gc_no();
+        let pool_guards = attachment.pool_guards().clone();
+        let mut table_cache = TableCache::new(&self.catalog);
+        if inner
+            .index_undo_mut()
+            .rollback(&mut table_cache, &pool_guards, sts)
+            .await
+            .is_err()
+        {
+            entry.publish_state(TrxEntryState::Failed);
+            let retention = inner.retain_and_discard_after_fatal_rollback(attachment);
+            self.retain_fatal_rollback(retention);
+            entry.finish(TrxEntryState::Failed);
+            return Err(self.poison_storage(FatalError::RollbackAccess).into());
+        }
+        if inner
+            .row_undo_mut()
+            .rollback(&mut table_cache, &pool_guards, sts)
+            .await
+            .is_err()
+        {
+            entry.publish_state(TrxEntryState::Failed);
+            let retention = inner.retain_and_discard_after_fatal_rollback(attachment);
+            self.retain_fatal_rollback(retention);
+            entry.finish(TrxEntryState::Failed);
+            return Err(self.poison_storage(FatalError::RollbackAccess).into());
+        }
+        inner.effects_mut().clear_for_rollback();
+        self.redo_log.gc_buckets[gc_no].record_rollback_for_purge(sts);
+        inner.release_transaction_locks(attachment);
+        inner.finish_session_rollback(attachment);
+        entry.finish(TrxEntryState::Terminal);
+        Ok(())
+    }
+
+    /// Discard a prepared transaction that has no runtime effects.
+    ///
+    /// This path does not assign a CTS. Transactions with volatile effects but
+    /// no log still require ordered commit and must not route here.
+    #[inline]
+    fn discard_unordered_prepared(&self, mut trx: PreparedTrx) {
+        debug_assert!(!trx.require_durability());
+        debug_assert!(!trx.require_ordered_commit());
+        let payload = trx
+            .payload
+            .take()
+            .expect("prepared no-op cleanup requires user transaction payload");
+        self.redo_log.gc_buckets[payload.gc_no].record_rollback_for_purge(payload.sts);
+        if let Some(s) = trx.attachment.take() {
+            s.rollback();
+        }
+        trx.release_transaction_locks();
+    }
+
+    /// Returns statistics of group commit.
+    #[inline]
+    #[cfg_attr(not(test), expect(dead_code, reason = "internal trx sys stats"))]
+    pub(crate) fn trx_sys_stats(&self) -> TrxSysStats {
+        let mut stats = TrxSysStats::default();
+        let redo_log = &*self.redo_log;
+        stats.trx_count += redo_log.stats.trx_count.load(Ordering::Relaxed);
+        stats.commit_count += redo_log.stats.commit_count.load(Ordering::Relaxed);
+        stats.log_bytes += redo_log.stats.log_bytes.load(Ordering::Relaxed);
+        stats.sync_count += redo_log.stats.sync_count.load(Ordering::Relaxed);
+        stats.sync_nanos += redo_log.stats.sync_nanos.load(Ordering::Relaxed);
+        let io_stats = redo_log.io_backend_stats();
+        stats.io_submit_and_wait_count += io_stats.submit_and_wait_calls;
+        stats.io_submit_and_wait_nanos += io_stats.submit_and_wait_nanos;
+        stats.purge_trx_count += redo_log.stats.purge_trx_count.load(Ordering::Relaxed);
+        stats.purge_row_count += redo_log.stats.purge_row_count.load(Ordering::Relaxed);
+        stats.purge_index_count += redo_log.stats.purge_index_count.load(Ordering::Relaxed);
+        stats
+    }
+
+    /// Returns global visible snapshot timestamp.
+    #[inline]
+    pub(crate) fn global_visible_sts(&self) -> TrxID {
+        TrxID::new(self.global_visible_sts.load(Ordering::Relaxed))
+    }
+
+    /// Update global visible snapshot timestamp.
+    #[inline]
+    pub(crate) fn update_global_visible_sts(&self, sts: TrxID) {
+        debug_assert!({
+            let curr_sts = TrxID::new(self.global_visible_sts.load(Ordering::Relaxed));
+            sts >= curr_sts
+        });
+        self.global_visible_sts
+            .store(sts.as_u64(), Ordering::SeqCst)
+    }
+
+    /// Start the background log thread.
+    #[inline]
+    pub(crate) fn start_log_thread(trx_sys: QuiescentGuard<Self>) -> JoinHandle<()> {
+        let trx_sys = trx_sys.into_sync();
+        let task_trx_sys = trx_sys.clone();
+        thread::spawn_named("Log-Thread", move || {
+            task_trx_sys
+                .redo_log
+                .log_loop(&task_trx_sys, &task_trx_sys.config);
+        })
+    }
+
+    /// Start the transaction cleanup worker.
+    ///
+    /// The thread blocks once at the top level, then handles cleanup messages
+    /// through async rollback code. It exits only when the sender side is gone
+    /// or when it receives `Stop`; in the `Stop` case it drains any messages
+    /// already queued behind the marker. Worker shutdown relies on this drain
+    /// behavior to let failed-precommit handoffs finish before lower-level
+    /// table, pool, and file components are torn down.
+    #[inline]
+    pub(crate) fn start_cleanup_thread(cleanup_rx: Receiver<TrxCleanupMessage>) -> JoinHandle<()> {
+        thread::spawn_named("Trx-Cleanup-Thread", move || {
+            smol::block_on(async move {
+                while let Ok(message) = cleanup_rx.recv_async().await {
+                    if run_trx_cleanup_message(message).await {
+                        continue;
+                    }
+                    while let Ok(message) = cleanup_rx.try_recv() {
+                        let _ = run_trx_cleanup_message(message).await;
+                    }
+                    return;
+                }
+            })
+        })
+    }
+
+    /// Queue abandoned transaction rollback cleanup.
+    ///
+    /// This is a best-effort signal from public-handle drop or owner shutdown
+    /// scanning. During normal operation the receiver is alive; during owner
+    /// shutdown, the engine keeps scanning and waiting for active transaction
+    /// state to become terminal before component teardown starts.
+    #[inline]
+    pub(crate) fn request_abandoned_trx_cleanup(
+        &self,
+        engine: EngineRef,
+        session_id: crate::id::SessionID,
+        trx_id: TrxID,
+        reason: TrxCleanupReason,
+    ) {
+        let _ = self.cleanup_tx.send(TrxCleanupMessage::Job(TrxCleanupJob {
+            engine,
+            session_id,
+            trx_id,
+            reason,
+        }));
+    }
+
+    /// Queue failed-precommit rollback cleanup.
+    ///
+    /// Unlike abandoned cleanup, this is not best effort. A user precommit
+    /// transaction owns undo memory that in-memory MVCC structures can still
+    /// reference until rollback runs. Therefore every failed-precommit producer
+    /// must enqueue cleanup before waiters are completed.
+    ///
+    /// Send failure means the cleanup receiver is gone. That should be
+    /// unreachable for normal shutdown: transaction-system worker shutdown
+    /// first closes group-commit admission, wakes and joins the log thread,
+    /// and only then sends cleanup `Stop` and joins the cleanup worker.
+    #[inline]
+    pub(crate) fn request_failed_precommit_cleanup(&self, job: FailedPrecommitCleanupJob) {
+        if let Err(err) = self
+            .cleanup_tx
+            .send(TrxCleanupMessage::FailedPrecommit(job))
+        {
+            // The returned job may own rollback-capable `PrecommitTrx` payloads.
+            // Do not drop, discard, or run it from this synchronous caller. The
+            // closed receiver means the worker-lifetime invariant is already
+            // broken, so leak the payload and fail at the invariant boundary.
+            std::mem::forget(err.0);
+            panic!("failed-precommit cleanup receiver closed before log thread stopped");
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), expect(dead_code, reason = "reserved log_reader"))]
+    pub(crate) fn log_reader(&self, log_file_path: impl AsRef<Path>) -> Result<MmapLogReader> {
+        MmapLogReader::new(
+            log_file_path,
+            self.config.max_io_size.as_u64() as usize,
+            self.config.log_file_max_size.as_u64() as usize,
+            self.config.max_io_size.as_u64() as usize * LOG_HEADER_PAGES,
+        )
+    }
+
+    /// Returns the ordered-completion watermark `W` from the redo log.
+    ///
+    /// This is used as the upper bound for scanning durable redo. No-log
+    /// commit barriers can advance this runtime watermark, but recovery still
+    /// seeds future timestamps only from checkpoint metadata, table roots, and
+    /// real redo headers.
+    #[inline]
+    pub(crate) fn persisted_watermark_cts(&self) -> TrxID {
+        TrxID::new(self.redo_log.persisted_cts.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(crate) fn catalog_checkpoint_scan_config(&self) -> Result<CatalogCheckpointScanConfig> {
+        Ok(CatalogCheckpointScanConfig {
+            file_prefix: self.config.file_prefix()?,
+            io_depth_per_log: self.config.io_depth_per_log,
+            log_file_max_size: self.config.log_file_max_size.as_u64() as usize,
+            max_io_size: self.config.max_io_size.as_u64() as usize,
+        })
+    }
+}
+
+/// Terminal rollback job owned by the transaction cleanup worker.
+///
+/// Once a terminal rollback claim is created, the claimed mutable transaction
+/// core owns rollback-capable undo and session cleanup obligations. This job
+/// transfers that ownership to the cleanup worker before any rollback await
+/// point, so dropping the public rollback waiter cannot cancel cleanup.
+pub(crate) struct TerminalRollbackCleanupJob {
+    claim: TrxCompletionClaim,
+    completion: Arc<Completion<()>>,
+    operation: &'static str,
+}
+
+impl TerminalRollbackCleanupJob {
+    #[inline]
+    async fn run(self) {
+        #[cfg(test)]
+        let trx_id = self.claim.entry.trx_id();
+        let trx_sys = self.claim.engine().trx_sys.clone();
+        #[cfg(test)]
+        tests::run_terminal_rollback_test_hook(trx_id, self.operation);
+        let result = trx_sys.rollback_claim(self.claim, self.operation).await;
+        match result {
+            Ok(()) => self.completion.complete(Ok(())),
+            Err(err) => self
+                .completion
+                .complete(Err(CompletionErrorKind::report_error(
+                    err,
+                    format!("terminal rollback cleanup failed: {}", self.operation),
+                ))),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TrxSysStats {
+    pub(crate) commit_count: usize,
+    pub(crate) trx_count: usize,
+    pub(crate) log_bytes: usize,
+    pub(crate) sync_count: usize,
+    pub(crate) sync_nanos: usize,
+    /// Number of backend submit-or-wait calls observed by the log thread.
+    ///
+    /// On `libaio`, one logical IO commonly contributes separate submit and
+    /// wait syscalls, so this count can be roughly doubled compared with
+    /// `io_uring` for serialized workloads.
+    pub(crate) io_submit_and_wait_count: usize,
+    /// Total non-overlapping nanoseconds spent in backend submit-or-wait calls.
+    pub(crate) io_submit_and_wait_nanos: usize,
+    pub(crate) purge_trx_count: usize,
+    pub(crate) purge_row_count: usize,
+    pub(crate) purge_index_count: usize,
+}
+
+#[inline]
+async fn run_trx_cleanup_job(job: TrxCleanupJob) {
+    let TrxCleanupJob {
+        engine,
+        session_id,
+        trx_id,
+        reason,
+    } = job;
+    let operation = match reason {
+        TrxCleanupReason::HandleDrop => "cleanup dropped transaction handle",
+        TrxCleanupReason::ShutdownDrain => "cleanup shutdown abandoned transaction",
+    };
+    let (entry, session) = match engine
+        .session_registry
+        .resolve_trx(session_id, trx_id, operation)
+    {
+        Ok(parts) => parts,
+        Err(_) => return,
+    };
+    match entry.inspect_state() {
+        TrxEntryState::Abandoned => {
+            let trx_sys = engine.trx_sys.clone();
+            let attachment = TrxAttachment::new(engine, session, trx_id);
+            let claim = match TrxCompletionClaim::cleanup(entry, attachment, operation) {
+                Ok(claim) => claim,
+                Err(_) => return,
+            };
+            let _ = trx_sys.cleanup_abandoned_transaction(claim).await;
+        }
+        TrxEntryState::Active
+        | TrxEntryState::CheckedOut
+        | TrxEntryState::CheckedOutAbandoned
+        | TrxEntryState::Committing
+        | TrxEntryState::RollingBack
+        | TrxEntryState::CleanupRunning
+        | TrxEntryState::Terminal
+        | TrxEntryState::Failed => {}
+    }
+}
+
+#[inline]
+async fn run_trx_cleanup_message(message: TrxCleanupMessage) -> bool {
+    match message {
+        TrxCleanupMessage::Job(job) => {
+            run_trx_cleanup_job(job).await;
+            true
+        }
+        TrxCleanupMessage::TerminalRollback(job) => {
+            job.run().await;
+            true
+        }
+        TrxCleanupMessage::FailedPrecommit(job) => {
+            job.run().await;
+            true
+        }
+        TrxCleanupMessage::Stop => false,
+    }
+}
+
+impl Component for TransactionSystem {
+    type Config = TrxSysConfig;
+    type Owned = Self;
+    type Access = QuiescentGuard<Self>;
+
+    const NAME: &'static str = "trx_sys";
+
+    #[inline]
+    async fn build(
+        config: Self::Config,
+        registry: &mut ComponentRegistry,
+        mut shelf: ShelfScope<'_, Self>,
+    ) -> Result<()> {
+        let meta_pool = registry.dependency::<MetaPool>()?;
+        let index_pool = registry.dependency::<IndexPool>()?;
+        let mem_pool = registry.dependency::<MemPool>()?;
+        let table_fs = registry.dependency::<FileSystem>()?;
+        let disk_pool = registry.dependency::<DiskPool>()?;
+        let catalog = registry.dependency::<Catalog>()?;
+
+        let (trx_sys, startup) = config
+            .prepare(
+                meta_pool.clone_inner(),
+                index_pool.clone_inner(),
+                mem_pool.clone_inner(),
+                table_fs,
+                disk_pool.clone_inner(),
+                catalog,
+            )
+            .await?;
+        registry.register::<Self>(trx_sys)?;
+        shelf.put::<TransactionSystemWorkers>(startup)?;
+        TransactionSystemWorkers::build((), registry, shelf.scope::<TransactionSystemWorkers>())
+            .await
+    }
+
+    #[inline]
+    fn access(owner: &QuiescentBox<Self::Owned>) -> Self::Access {
+        owner.guard()
+    }
+
+    #[inline]
+    fn shutdown(_component: &Self::Owned) {}
+}
+
+impl Component for TransactionSystemWorkers {
+    type Config = ();
+    type Owned = TransactionSystemWorkersOwned;
+    type Access = ();
+
+    const NAME: &'static str = "trx_sys_workers";
+
+    #[inline]
+    async fn build(
+        _config: Self::Config,
+        registry: &mut ComponentRegistry,
+        mut shelf: ShelfScope<'_, Self>,
+    ) -> Result<()> {
+        let trx_sys = registry.dependency::<TransactionSystem>()?;
+        let startup = shelf.take::<TransactionSystem>().ok_or_else(|| {
+            Error::from(
+                Report::new(InternalError::ComponentProvisionMissing)
+                    .attach("provider=TransactionSystem, consumer=TransactionRuntime"),
+            )
+        })?;
+        registry.register::<Self>(startup.start(trx_sys))
+    }
+
+    #[inline]
+    fn access(_owner: &QuiescentBox<Self::Owned>) -> Self::Access {}
+
+    #[inline]
+    fn shutdown(component: &Self::Owned) {
+        if component.shutdown_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        // Shutdown is independent from storage poison. A poisoned runtime may
+        // have already caused one worker to exit early, but owner-side teardown
+        // still has to signal every channel and join every worker handle.
+        //
+        // Cleanup lifetime invariant:
+        // 1. Close group-commit admission and wake the log thread.
+        // 2. Join the log thread, so all queued/inflight failed-precommit groups
+        //    have either handed committed payloads to purge or rollback jobs to cleanup.
+        // 3. Send cleanup Stop; the cleanup worker drains already queued
+        //    abandoned, terminal rollback, and failed-precommit jobs before it exits.
+        // 4. Send purge Stop; purge drains committed payloads accepted before
+        //    the stop marker and then exits.
+        //
+        // This keeps rollback-capable terminal and precommit payloads alive
+        // until cleanup resolves them, keeps committed payload analysis ahead
+        // of purge shutdown, and keeps cleanup/purge ahead of Catalog/pool/file
+        // teardown because TransactionSystemWorkers shuts down before those
+        // components.
+        component.workers.shutdown(&component.trx_sys);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::buffer::PoolRole;
+    use crate::catalog::tests::table2;
+    use crate::conf::{EngineConfig, EvictableBufferPoolConfig};
+    use crate::id::{RowID, TableID};
+    use crate::value::Val;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    type TerminalRollbackTestHook = Arc<dyn Fn(TrxID, &'static str) + Send + Sync + 'static>;
+
+    fn terminal_rollback_test_hook_slot() -> &'static Mutex<Option<TerminalRollbackTestHook>> {
+        static HOOK: std::sync::OnceLock<Mutex<Option<TerminalRollbackTestHook>>> =
+            std::sync::OnceLock::new();
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Guard that restores the previous terminal rollback test hook on drop.
+    pub(crate) struct TerminalRollbackTestHookGuard {
+        previous: Option<TerminalRollbackTestHook>,
+    }
+
+    impl Drop for TerminalRollbackTestHookGuard {
+        #[inline]
+        fn drop(&mut self) {
+            *terminal_rollback_test_hook_slot().lock() = self.previous.take();
+        }
+    }
+
+    /// Install a test-only hook invoked after terminal rollback worker ownership.
+    #[inline]
+    pub(crate) fn install_terminal_rollback_test_hook(
+        hook: TerminalRollbackTestHook,
+    ) -> TerminalRollbackTestHookGuard {
+        let mut slot = terminal_rollback_test_hook_slot().lock();
+        let previous = slot.replace(hook);
+        TerminalRollbackTestHookGuard { previous }
+    }
+
+    #[inline]
+    pub(crate) fn run_terminal_rollback_test_hook(trx_id: TrxID, operation: &'static str) {
+        let hook = terminal_rollback_test_hook_slot().lock().clone();
+        if let Some(hook) = hook {
+            hook(trx_id, operation);
+        }
+    }
+
+    pub(crate) fn retains_statement_row_undo(
+        trx_sys: &TransactionSystem,
+        table_id: TableID,
+        row_id: RowID,
+    ) -> bool {
+        trx_sys
+            .fatal_rollback_retention
+            .lock()
+            .iter()
+            .any(|retention| match retention {
+                FatalRollbackRetention::Statement { row_undo, .. } => row_undo
+                    .iter()
+                    .any(|undo| undo.table_id == table_id && undo.row_id == row_id),
+                _ => false,
+            })
+    }
+
+    #[test]
+    fn test_transaction_system() {
+        smol::block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let main_dir = temp_dir.path().to_path_buf();
+            let engine = EngineConfig::default()
+                .storage_root(main_dir)
+                .data_buffer(
+                    EvictableBufferPoolConfig::default()
+                        .role(PoolRole::Mem)
+                        .max_mem_size(128usize * 1024 * 1024)
+                        .max_file_size(256usize * 1024 * 1024),
+                )
+                .trx(TrxSysConfig::default().log_file_stem("redo_trx"))
+                .build()
+                .await
+                .unwrap();
+            let mut session = engine.new_session().unwrap();
+            {
+                let trx = session.begin_trx().unwrap();
+                let _ = smol::block_on(trx.commit());
+            }
+            {
+                let engine = engine.new_ref().unwrap();
+                std::thread::spawn(move || {
+                    let mut session = engine.new_session().unwrap();
+                    let trx = session.begin_trx().unwrap();
+                    let _ = smol::block_on(trx.commit());
+                })
+                .join()
+                .unwrap();
+            }
+
+            drop(session);
+            drop(engine);
+        })
+    }
+
+    #[test]
+    fn test_poison_storage_records_error_before_publishing_flag() {
+        smol::block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let main_dir = temp_dir.path().to_path_buf();
+            let engine = EngineConfig::default()
+                .storage_root(main_dir)
+                .data_buffer(
+                    EvictableBufferPoolConfig::default()
+                        .role(PoolRole::Mem)
+                        .max_mem_size(128usize * 1024 * 1024)
+                        .max_file_size(256usize * 1024 * 1024),
+                )
+                .trx(TrxSysConfig::default().log_file_stem("redo_poison_lock_order"))
+                .build()
+                .await
+                .unwrap();
+
+            let trx_sys = engine.inner().trx_sys.clone();
+            let blocked = trx_sys.storage_poison_err.lock();
+            let started = Arc::new(AtomicBool::new(false));
+            let finished = Arc::new(AtomicBool::new(false));
+
+            let worker_started = Arc::clone(&started);
+            let worker_finished = Arc::clone(&finished);
+            let worker_trx_sys = trx_sys.clone();
+            let handle = std::thread::spawn(move || {
+                worker_started.store(true, Ordering::Release);
+                let err = worker_trx_sys.poison_storage(FatalError::RedoWrite);
+                worker_finished.store(true, Ordering::Release);
+                err
+            });
+
+            while !started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            for _ in 0..20 {
+                assert!(
+                    !trx_sys.storage_poisoned.load(Ordering::Acquire),
+                    "poison flag must not publish before poison error is recorded"
+                );
+                assert!(
+                    !finished.load(Ordering::Acquire),
+                    "poison call should remain blocked while poison error lock is held"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(trx_sys.storage_poison_error().is_none());
+
+            drop(blocked);
+
+            let err = handle.join().unwrap();
+            assert_eq!(*err.current_context(), FatalError::RedoWrite);
+            assert!(trx_sys.storage_poisoned.load(Ordering::Acquire));
+            assert!(
+                trx_sys
+                    .storage_poison_error()
+                    .as_ref()
+                    .is_some_and(|err| { *err.current_context() == FatalError::RedoWrite })
+            );
+            assert!(
+                trx_sys
+                    .ensure_runtime_healthy()
+                    .as_ref()
+                    .is_err_and(|err| { *err.current_context() == FatalError::RedoWrite })
+            );
+
+            drop(trx_sys);
+            drop(engine);
+        });
+    }
+
+    #[test]
+    fn test_poison_storage_concurrent_callers_share_first_error() {
+        smol::block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let main_dir = temp_dir.path().to_path_buf();
+            let engine = EngineConfig::default()
+                .storage_root(main_dir)
+                .data_buffer(
+                    EvictableBufferPoolConfig::default()
+                        .role(PoolRole::Mem)
+                        .max_mem_size(128usize * 1024 * 1024)
+                        .max_file_size(256usize * 1024 * 1024),
+                )
+                .trx(TrxSysConfig::default().log_file_stem("redo_poison_concurrent"))
+                .build()
+                .await
+                .unwrap();
+
+            let trx_sys = engine.inner().trx_sys.clone();
+            let barrier = Arc::new(Barrier::new(3));
+
+            let worker_a_barrier = Arc::clone(&barrier);
+            let worker_a_trx_sys = trx_sys.clone();
+            let worker_a = std::thread::spawn(move || {
+                worker_a_barrier.wait();
+                worker_a_trx_sys.poison_storage(FatalError::RedoWrite)
+            });
+
+            let worker_b_barrier = Arc::clone(&barrier);
+            let worker_b_trx_sys = trx_sys.clone();
+            let worker_b = std::thread::spawn(move || {
+                worker_b_barrier.wait();
+                worker_b_trx_sys.poison_storage(FatalError::RedoSync)
+            });
+
+            barrier.wait();
+
+            let err_a = worker_a.join().unwrap();
+            let err_b = worker_b.join().unwrap();
+            let stored = trx_sys.storage_poison_error().unwrap();
+            let err_a_reason = *err_a.current_context();
+            let err_b_reason = *err_b.current_context();
+            let stored_reason = *stored.current_context();
+
+            assert!(trx_sys.storage_poisoned.load(Ordering::Acquire));
+            assert_eq!(err_a_reason, err_b_reason);
+            assert_eq!(stored_reason, err_a_reason);
+            assert!(
+                trx_sys
+                    .ensure_runtime_healthy()
+                    .as_ref()
+                    .is_err_and(|err| *err.current_context() == stored_reason)
+            );
+            assert!(matches!(
+                stored_reason,
+                FatalError::RedoWrite | FatalError::RedoSync
+            ));
+
+            drop(trx_sys);
+            drop(engine);
+        });
+    }
+
+    #[test]
+    fn test_log_rotate() {
+        // 2000 rows, 200 bytes each row, 4M log file size.
+        // log file is 1MB, so it will rotate at least 4 times.
+        // Due to alignment of direct IO, the write amplification might
+        // be higher and produce more files.
+        const COUNT: usize = 2000;
+        smol::block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let main_dir = temp_dir.path().to_path_buf();
+            let engine = EngineConfig::default()
+                .storage_root(main_dir)
+                .data_buffer(
+                    EvictableBufferPoolConfig::default()
+                        .role(PoolRole::Mem)
+                        .max_mem_size(128usize * 1024 * 1024)
+                        .max_file_size(256usize * 1024 * 1024),
+                )
+                .trx(
+                    TrxSysConfig::default()
+                        .log_file_stem("redo_rotate")
+                        .log_file_max_size(1024u64 * 1024),
+                )
+                .build()
+                .await
+                .unwrap();
+            let table_id = table2(&engine).await;
+
+            let mut session = engine.new_session().unwrap();
+            let s = [1u8; 196];
+            for i in 0..COUNT {
+                let mut trx = session.begin_trx().unwrap();
+                trx.exec(async |stmt| {
+                    let insert = vec![Val::from(i as i32), Val::from(&s[..])];
+                    stmt.table_insert_mvcc(table_id, insert).await?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                trx.commit().await.unwrap();
+            }
+            drop(session);
+            drop(engine);
+        });
+    }
+}

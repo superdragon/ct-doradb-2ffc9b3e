@@ -1,0 +1,12 @@
+/target
+/doradb-storage/target
+/.worktrees
+Cargo.lock
+/.vscode
+tarpaulin-report.html
+.env
+gha-creds-*.json
+
+# draft designs
+/docs/drafts
+
